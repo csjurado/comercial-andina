@@ -1,0 +1,139 @@
+name: Despliegue controlado Comercial Andina
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Imagen a desplegar
+        type: choice
+        options:
+          - stable
+          - candidate
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comercial-andina-test
+  cancel-in-progress: false
+
+jobs:
+  seguridad:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    outputs:
+      tag: ${{ steps.imagen.outputs.tag }}
+      digest: ${{ steps.imagen.outputs.digest }}
+      version: ${{ steps.imagen.outputs.version }}
+
+    steps:
+      - name: Seleccionar imagen
+        id: imagen
+        env:
+          STABLE_TAG: ${{ vars.APP_STABLE_TAG }}
+          STABLE_DIGEST: ${{ vars.APP_STABLE_DIGEST }}
+          CANDIDATE_TAG: ${{ vars.APP_CANDIDATE_TAG }}
+          CANDIDATE_DIGEST: ${{ vars.APP_CANDIDATE_DIGEST }}
+        run: |
+          if [ "${{ inputs.version }}" = "candidate" ]; then
+            echo "tag=$CANDIDATE_TAG" >> "$GITHUB_OUTPUT"
+            echo "digest=$CANDIDATE_DIGEST" >> "$GITHUB_OUTPUT"
+            echo "version=2.0" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$STABLE_TAG" >> "$GITHUB_OUTPUT"
+            echo "digest=$STABLE_DIGEST" >> "$GITHUB_OUTPUT"
+            echo "version=1.0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Escanear vulnerabilidades
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: v0.77.0
+          image-ref: ${{ steps.imagen.outputs.digest }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  desplegar:
+    needs: seguridad
+    runs-on: ubuntu-latest
+    environment: test
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      APP: ${{ vars.AZURE_WEBAPP_NAME }}
+      RG: ${{ vars.AZURE_APP_RESOURCE_GROUP }}
+      CONTAINER: ${{ vars.AZURE_CONTAINER_NAME }}
+      URL: ${{ vars.AZURE_WEBAPP_URL }}
+      TAG: ${{ needs.seguridad.outputs.tag }}
+      DIGEST: ${{ needs.seguridad.outputs.digest }}
+      VERSION: ${{ needs.seguridad.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Autenticar mediante OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verificar integridad de la imagen
+        run: |
+          test "${TAG%:*}" = "${DIGEST%@*}"
+
+          RESULTADO=$(docker buildx imagetools inspect "$TAG")
+          ACTUAL=$(awk '$1 == "Digest:" {print $2; exit}' <<< "$RESULTADO")
+
+          test "$ACTUAL" = "${DIGEST##*@}"
+
+      - name: Desplegar imagen en Azure
+        run: |
+          SUB=$(az account show --query id -o tsv)
+
+          URI="https://management.azure.com/subscriptions/$SUB/resourceGroups/$RG/providers/Microsoft.Web/sites/$APP/sitecontainers/$CONTAINER?api-version=2025-03-01"
+
+          # Comprobar que el contenedor existe
+          ACTUAL=$(az rest --method get --url "$URI")
+
+          echo "$ACTUAL" | jq -e '.properties.isMain == true'
+
+          # Actualizar la imagen del contenedor
+          BODY=$(jq -n --arg image "$TAG" '{
+            properties: {
+              image: $image,
+              isMain: true,
+              targetPort: "8080",
+              authType: "Anonymous"
+            }
+          }')
+
+          az rest --method put \
+            --url "$URI" \
+            --headers "Content-Type=application/json" \
+            --body "$BODY"
+
+      - name: Esperar disponibilidad
+        run: |
+          for i in {1..24}; do
+            if curl -fsS --max-time 4 "$URL/salud" |
+              jq -e --arg v "$VERSION" '.version == $v and .estado == "activo"'; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+
+      - name: Validar funcionamiento
+        run: |
+          python3 scripts/medir_portal.py \
+            --url "$URL" --version "$VERSION"
