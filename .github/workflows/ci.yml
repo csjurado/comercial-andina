@@ -15,8 +15,19 @@ name: Integracion continua Comercial Andina
         required: false
         default: false
 
+      mantenimiento:
+        description: "Valor de MAINTENANCE_MODE para esta ejecucion"
+        type: choice
+        options: ['false', 'true']
+        default: 'false'
+
 permissions:
   contents: read
+
+# Modo mantenimiento: en ejecuciones manuales manda el input; en push/PR la
+# variable del repositorio MAINTENANCE_MODE; si no existe, queda desactivado.
+env:
+  MAINTENANCE_MODE: ${{ (github.event_name == 'workflow_dispatch' && inputs.mantenimiento) || vars.MAINTENANCE_MODE || 'false' }}
 
 jobs:
 
@@ -168,11 +179,76 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  preparar_artefacto:
-    name: Preparar artefacto de entrega
-    needs: [validar_iac, probar_app]
+  comprobar_entrega:
+    name: Comprobar entrega de la aplicacion
+    needs: probar_app
     runs-on: ubuntu-latest
 
+    steps:
+      # Sin checkout: se usa unicamente el artefacto que genero probar_app.
+      - name: Preparar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Recuperar aplicacion comprobada
+        uses: actions/download-artifact@v8
+        with:
+          name: aplicacion-validada
+          path: entrega
+
+      - name: Verificar integridad y trazabilidad
+        shell: bash
+        run: |
+          cd entrega
+          test "$(cat commit.txt)" = "$GITHUB_SHA"
+          sha256sum -c SHA256SUMS
+
+      - name: Ejecutar aplicacion desde el artefacto
+        shell: bash
+        run: |
+          mkdir -p ejecucion
+          tar -xzf entrega/portal-pedidos.tgz -C ejecucion
+          echo "MAINTENANCE_MODE=$MAINTENANCE_MODE"
+          cd ejecucion
+          nohup python -m app.main > "$RUNNER_TEMP/portal.log" 2>&1 &
+
+      - name: Verificar que /salud responda 200 y activo
+        shell: bash
+        run: |
+          CODIGO=000
+          for intento in {1..15}; do
+            CODIGO=$(curl -sS --max-time 2 -o /tmp/salud.json \
+              -w '%{http_code}' http://127.0.0.1:8080/salud || true)
+            [ "$CODIGO" != "000" ] && break
+            sleep 1
+          done
+
+          echo "HTTP $CODIGO"
+          cat /tmp/salud.json || true
+          echo
+
+          if [ "$CODIGO" != "200" ]; then
+            echo "::error::/salud devolvio HTTP $CODIGO (se esperaba 200). Entrega bloqueada."
+            exit 1
+          fi
+
+          jq -e '.estado == "activo"' /tmp/salud.json > /dev/null || {
+            echo "::error::/salud no reporta estado activo. Entrega bloqueada."
+            exit 1
+          }
+
+          echo "Entrega comprobada: HTTP 200 y estado activo"
+
+      - name: Mostrar log de la aplicacion
+        if: always()
+        shell: bash
+        run: cat "$RUNNER_TEMP/portal.log" || true
+
+  preparar_artefacto:
+    name: Preparar artefacto de entrega
+    needs: [validar_iac, probar_app, comprobar_entrega]
+    runs-on: ubuntu-latest
     steps:
       - name: Descargar infraestructura
         uses: actions/download-artifact@v8
@@ -208,7 +284,6 @@ jobs:
           path: salida/
           if-no-files-found: error
           retention-days: 7
-
 
   comprobar_imagen:
     name: Comprobar imagen Docker
