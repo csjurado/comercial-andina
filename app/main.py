@@ -2,7 +2,9 @@
 import json
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
 APP_VERSION = "1.0"
+
 
 def estado_por_tiempo(milisegundos):
     """Decide si el tiempo de respuesta es aceptable para este ejemplo."""
@@ -11,26 +13,45 @@ def estado_por_tiempo(milisegundos):
     return "saludable" if milisegundos <= 500 else "revisar"
 
 
+def modo_mantenimiento():
+    """True solo si MAINTENANCE_MODE vale 'true' (sin distinguir mayúsculas)."""
+    return os.environ.get("MAINTENANCE_MODE", "false").strip().lower() == "true"
+
+
+def estado_salud():
+    """Código HTTP y estado que debe devolver /salud según MAINTENANCE_MODE."""
+    if modo_mantenimiento():
+        return 503, "mantenimiento"
+    return 200, "activo"
+
+
 class Manejador(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path not in ("/", "/salud"):
-            self.send_error(404, "Ruta no encontrada")
-            return
-        respuesta = {
-            "aplicacion": "portal-pedidos",
-            "estado": "activo",
-            "version": APP_VERSION,
-            "entorno": os.environ.get("APP_ENV", "local")
-        }
-        datos = json.dumps(respuesta).encode("utf-8")
-        self.send_response(200)
+    def _responder(self, codigo, cuerpo):
+        datos = json.dumps(cuerpo).encode("utf-8")
+        self.send_response(codigo)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(datos)))
         self.end_headers()
         self.wfile.write(datos)
 
+    def do_GET(self):
+        if self.path not in ("/", "/salud"):
+            self.send_error(404, "Ruta no encontrada")
+            return
+        codigo, estado = estado_salud()
+        self._responder(codigo, {
+            "aplicacion": "portal-pedidos",
+            "estado": estado,
+            "version": APP_VERSION,
+            "entorno": os.environ.get("APP_ENV", "local"),
+        })
+
+    def log_message(self, formato, *args):
+        if os.environ.get("PORTAL_SILENCIOSO") != "1":
+            super().log_message(formato, *args)
+
 
 if __name__ == "__main__":
     puerto = int(os.environ.get("PORT", "8080"))
-    print(f"Portal de ejemplo disponible en http://localhost:{puerto}")
+    print(f"Portal de ejemplo disponible en http://localhost:{puerto}", flush=True)
     HTTPServer(("0.0.0.0", puerto), Manejador).serve_forever()
