@@ -5,11 +5,13 @@ Portal didáctico de pedidos en Python (sin dependencias externas) con infraestr
 | Ruta | Respuesta |
 | --- | --- |
 | `/` y `/salud` | Estado del portal: `aplicacion`, `estado`, `version`, `entorno` |
+| `/pedidos/limite` | Límite de pedidos: `limite_pedidos` y `origen` (`predeterminado` o `variable`) |
 
 | Variable de entorno | Efecto |
 | --- | --- |
 | `APP_ENV` | Nombre del entorno que reporta la app (por defecto `local`) |
 | `MAINTENANCE_MODE` | `true` pone `/salud` en HTTP 503 `mantenimiento`; `false` o sin definir, HTTP 200 `activo` |
+| `LIMITE_PEDIDOS` | Límite de pedidos; tiene prioridad sobre el predeterminado de la versión |
 | `PORT` | Puerto de escucha (por defecto `8080`) |
 
 ```powershell
@@ -51,6 +53,49 @@ El modo mantenimiento queda **desactivado**.
 ### ¿Por qué las pruebas unitarias pasan y la comprobación de entrega falla?
 
 Responden preguntas distintas. Las pruebas unitarias verifican que el **código se comporta como se especificó**: cada prueba fija su propio `MAINTENANCE_MODE`, así que comprueban que con `true` la app responde 503 y con `false` responde 200, y ese comportamiento es correcto aunque la ejecución tenga el mantenimiento activado. La comprobación de entrega verifica algo operativo: si **esa versión, con la configuración real de la ejecución, está disponible** para los usuarios. Con el mantenimiento activado el código es correcto, pero el servicio responde 503, así que no se debe autorizar la entrega. Un código sin defectos no garantiza un despliegue utilizable: la configuración también forma parte de lo que se entrega.
+
+---
+
+## Tarea 3 — Imagen de contenedor y despliegue controlado
+
+### Requerimiento: límite de pedidos
+
+| Versión | Límite predeterminado | Con `LIMITE_PEDIDOS` |
+| --- | --- | --- |
+| 1.0 | 10 | El valor de la variable |
+| 2.0 | 20 | El valor de la variable |
+
+- Lógica en `app/main.py` (`limite_pedidos()` y la ruta `/pedidos/limite`). Un valor no entero o negativo responde HTTP 500.
+- Pruebas en `tests/test_limite.py`: el predeterminado debe corresponder a la versión, la variable tiene prioridad y la ruta HTTP responde lo esperado.
+- El modo mantenimiento sigue desactivado y se conservan las rutas y pruebas anteriores.
+
+### Construcción, comprobación y publicación
+
+El job `comprobar_imagen` construye la imagen una vez y la comprueba arrancándola: `/salud` y además `/pedidos/limite`, sin variable (predeterminado de la versión) y en un segundo contenedor de **la misma imagen** con `LIMITE_PEDIDOS=5`. `publicar_imagen` recupera ese mismo archivo, verifica SHA256 e ID y lo publica en GHCR. Cada versión se publicó al integrarse en `main`.
+
+| Versión | Imagen (digest) | Ejecución de publicación |
+| --- | --- | --- |
+| 1.0 | `ghcr.io/csjurado/comercial-andina@sha256:8c5b109baaa398e8236b60514cf21bf8096bff8c3afb25f4325758feff83bff9`<br>Etiqueta: `stable-1.0-c48bff75c8f2-50716979169-1` | [Ejecución 50716979169](https://github.com/csjurado/comercial-andina/actions/runs/50716979169) |
+| 2.0 | `ghcr.io/csjurado/comercial-andina@sha256:1dedd712d921ff31cd263a97a4d776f64f4117d01146f3f400a6a45020782443`<br>Etiqueta: `stable-2.0-a092138d2341-50717600026-1` | [Ejecución 50717600026](https://github.com/csjurado/comercial-andina/actions/runs/50717600026) |
+
+### Ejecución y recuperación
+
+Dos contenedores simultáneos desde GHCR, por digest: `dev` en el puerto 8081 y `test` en el 8082. La recuperación reemplaza solo el contenedor de `test` por la imagen 1.0 publicada, sin reconstruir nada y sin tocar `dev`. Se automatizó en `scripts/escenarios_limite.ps1`:
+
+```powershell
+.\scripts\escenarios_limite.ps1 `
+    -ImagenV1 "ghcr.io/csjurado/comercial-andina@sha256:8c5b109baaa398e8236b60514cf21bf8096bff8c3afb25f4325758feff83bff9" `
+    -ImagenV2 "ghcr.io/csjurado/comercial-andina@sha256:1dedd712d921ff31cd263a97a4d776f64f4117d01146f3f400a6a45020782443"
+```
+
+| Escenario | Contenedor (puerto) | Versión | Límite | Origen | Imagen |
+| --- | --- | --- | --- | --- | --- |
+| Inicial | dev (8081) | 2.0 | 5 | variable (`LIMITE_PEDIDOS=5`) | v2.0 `sha256:1dedd712…` |
+| Inicial | test (8082) | 2.0 | 20 | predeterminado | v2.0 `sha256:1dedd712…` |
+| Recuperación | dev (8081) | 2.0 | 5 | variable (`LIMITE_PEDIDOS=5`) | v2.0 `sha256:1dedd712…` (mismo contenedor) |
+| Recuperación | test (8082) | 1.0 | 10 | predeterminado | v1.0 `sha256:8c5b109b…` |
+
+Resultados verificados con solicitudes HTTP a `/pedidos/limite`. El script comprobó que el contenedor `dev` es el mismo antes y después de la recuperación (ID `2926d098aaaf`): solo se reemplazó `test`, sin reconstruir ninguna imagen.
 
 ---
 
