@@ -1,0 +1,165 @@
+name: Control operativo Comercial Andina
+
+run-name: "Control operativo: ${{ inputs.escenario }} (LIMITE_PEDIDOS=${{ inputs.limite_pedidos }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      escenario:
+        description: "Escenario a evaluar"
+        type: choice
+        options: ['inicial', 'problematico', 'recuperado']
+        default: 'inicial'
+      limite_pedidos:
+        description: "LIMITE_PEDIDOS configurado en el contenedor"
+        type: string
+        default: '5'
+      imagen:
+        description: "Imagen publicada en GHCR (referencia por digest)"
+        type: string
+        default: 'ghcr.io/csjurado/comercial-andina@sha256:1dedd712d921ff31cd263a97a4d776f64f4117d01146f3f400a6a45020782443'
+
+permissions:
+  contents: read
+
+env:
+  IMAGEN: ${{ inputs.imagen }}
+  ESCENARIO: ${{ inputs.escenario }}
+  LIMITE_PEDIDOS: ${{ inputs.limite_pedidos }}
+  LIMITE_ESPERADO: '5'
+
+jobs:
+  analizar_seguridad:
+    name: Analizar vulnerabilidades (Trivy)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validar referencia por digest
+        shell: bash
+        run: |
+          [[ "$IMAGEN" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::La imagen debe indicarse por digest (...@sha256:<64 hex>)"
+            exit 1
+          }
+
+      - name: Escanear imagen con Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: v0.77.0
+          image-ref: ${{ inputs.imagen }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: table
+          output: trivy-informe.txt
+          exit-code: '0'
+
+      - name: Resumir hallazgos
+        shell: bash
+        run: |
+          {
+            echo "### Trivy — vulnerabilidades HIGH y CRITICAL"
+            echo
+            echo "Imagen: \`$IMAGEN\`"
+            echo
+            echo '```'
+            grep -E "^Total:" trivy-informe.txt || echo "Sin hallazgos"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generar inventario de componentes (SBOM)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: v0.77.0
+          image-ref: ${{ inputs.imagen }}
+          format: cyclonedx
+          output: sbom.cdx.json
+
+      - name: Conservar informe de Trivy y SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-informe-${{ inputs.escenario }}-${{ github.run_attempt }}
+          path: |
+            trivy-informe.txt
+            sbom.cdx.json
+          retention-days: 30
+
+      # Politica de aceptacion inicial (igual que en clase): bloquea solo
+      # vulnerabilidades CRITICAL con correccion disponible.
+      - name: Aplicar politica de seguridad (CRITICAL con correccion)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: v0.77.0
+          image-ref: ${{ inputs.imagen }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  control_operativo:
+    name: Control operativo
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio (solo scripts)
+        uses: actions/checkout@v6
+
+      - name: Validar parametros
+        shell: bash
+        run: |
+          [[ "$IMAGEN" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::La imagen debe indicarse por digest (...@sha256:<64 hex>)"
+            exit 1
+          }
+          echo "Escenario: $ESCENARIO"
+          echo "Imagen: $IMAGEN"
+          echo "LIMITE_PEDIDOS configurado: $LIMITE_PEDIDOS"
+          echo "Limite esperado: $LIMITE_ESPERADO"
+
+      - name: Descargar imagen publicada (sin reconstruir)
+        shell: bash
+        run: |
+          docker pull "$IMAGEN"
+          echo "ID local de la imagen: $(docker image inspect "$IMAGEN" --format '{{.Id}}')"
+
+      - name: Ejecutar contenedor con la configuracion del escenario
+        shell: bash
+        run: |
+          docker run -d \
+            --name portal \
+            -p 127.0.0.1:8080:8080 \
+            -e APP_ENV=test \
+            -e LIMITE_PEDIDOS="$LIMITE_PEDIDOS" \
+            "$IMAGEN"
+
+          for intento in {1..15}; do
+            curl -s -o /dev/null --max-time 2 http://127.0.0.1:8080/salud && break
+            sleep 1
+          done
+
+      - name: Evaluar funcionamiento (20+ solicitudes, ambas rutas)
+        shell: bash
+        run: |
+          python3 scripts/control_operativo.py \
+            --url http://127.0.0.1:8080 \
+            --limite-esperado "$LIMITE_ESPERADO" \
+            --solicitudes 40 \
+            --escenario "$ESCENARIO" \
+            --limite-configurado "$LIMITE_PEDIDOS" \
+            --imagen "$IMAGEN" \
+            --salida evidencia/control-operativo.json
+
+      - name: Conservar evidencia
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencia-${{ inputs.escenario }}-${{ github.run_attempt }}
+          path: evidencia/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Mostrar logs y limpiar contenedor
+        if: always()
+        shell: bash
+        run: |
+          docker logs portal 2>&1 || true
+          docker rm -f portal || true
