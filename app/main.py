@@ -4,6 +4,7 @@ import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 APP_VERSION = "1.0"
+LIMITE_PREDETERMINADO = 10
 
 
 def estado_por_tiempo(milisegundos):
@@ -25,6 +26,18 @@ def estado_salud():
     return 200, "activo"
 
 
+
+def limite_pedidos():
+    """Límite de pedidos y su origen: LIMITE_PEDIDOS tiene prioridad sobre el predeterminado."""
+    valor = os.environ.get("LIMITE_PEDIDOS", "").strip()
+    if not valor:
+        return LIMITE_PREDETERMINADO, "predeterminado"
+    limite = int(valor)
+    if limite < 0:
+        raise ValueError("LIMITE_PEDIDOS no puede ser negativo")
+    return limite, "variable"
+
+
 class Manejador(BaseHTTPRequestHandler):
     def _responder(self, codigo, cuerpo):
         datos = json.dumps(cuerpo).encode("utf-8")
@@ -35,6 +48,20 @@ class Manejador(BaseHTTPRequestHandler):
         self.wfile.write(datos)
 
     def do_GET(self):
+        if self.path == "/pedidos/limite":
+            try:
+                limite, origen = limite_pedidos()
+            except ValueError:
+                self._responder(500, {"error": "LIMITE_PEDIDOS debe ser un entero no negativo"})
+                return
+            self._responder(200, {
+                "aplicacion": "portal-pedidos",
+                "version": APP_VERSION,
+                "entorno": os.environ.get("APP_ENV", "local"),
+                "limite_pedidos": limite,
+                "origen": origen,
+            })
+            return
         if self.path not in ("/", "/salud"):
             self.send_error(404, "Ruta no encontrada")
             return
