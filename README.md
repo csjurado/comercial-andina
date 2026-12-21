@@ -99,6 +99,56 @@ Resultados verificados con solicitudes HTTP a `/pedidos/limite`. El script compr
 
 ---
 
+## Tarea 4 — Entrega continua con controles y evidencia operativa
+
+### 1. Análisis de vulnerabilidades (Trivy 0.77.0)
+
+Imagen analizada: v2.0 de la Tarea 3, `ghcr.io/csjurado/comercial-andina@sha256:1dedd712d921ff31cd263a97a4d776f64f4117d01146f3f400a6a45020782443` (base `python:3.12-slim`, Debian 13.8).
+
+| Resultado | Valor |
+| --- | --- |
+| Vulnerabilidades HIGH / CRITICAL | **51 / 0** |
+| Con corrección disponible | **0** (49 *affected*, 1 *fix_deferred*) |
+| Origen | 15 CVE únicos, todos en paquetes del sistema base (util-linux, sqlite, ncurses, systemd, dpkg, acl, perl); 0 en dependencias Python |
+
+**Hallazgo relevante:** `CVE-2026-119374` en `libsqlite3-0` 3.46.1-7+deb13u2, ejecución de código arbitrario mediante un índice FTS5 corrupto. Es el tipo de impacto más grave del informe y el paquete acumula 6 CVE sin corrección publicada.
+
+**Evaluación:** la librería llega con el intérprete de Python (módulo `sqlite3`), pero la aplicación no la utiliza y el contenedor se ejecuta sin privilegios (`USER 10001`), por lo que la explotabilidad es baja.
+
+**Acción recomendada:**
+1. Aceptar el riesgo temporalmente y dejarlo documentado, porque aún no hay versión corregida.
+2. Reconstruir con `docker build --pull` en cuanto Debian publique el parche: Trivy pasará a marcarlo como *fixed* y la política del pipeline lo detectará. La v1.0 de clase (construida días antes) tenía 60 HIGH, varias con parche (openssl, glibc, zstd, shadow), que desaparecieron al reconstruir la v2.0 sobre la base actualizada.
+3. Fijar la imagen base por digest y actualizarla con Dependabot, y evaluar una base mínima (por ejemplo *distroless*) que no incluya sqlite, util-linux ni perl.
+
+En el workflow, el job *Analizar vulnerabilidades (Trivy)* registra el informe HIGH/CRITICAL y un inventario de componentes (SBOM CycloneDX) como evidencia, y aplica la política de clase: falla solo ante vulnerabilidades CRITICAL con corrección disponible.
+
+### 2. Control operativo
+
+`scripts/control_operativo.py` (adaptado de `medir_portal.py`) envía 40 solicitudes alternando `/salud` y `/pedidos/limite`. Cuenta como error cualquier HTTP distinto de 200, un `/salud` que no esté `activo` o un límite distinto del esperado. Registra los valores reales aunque no cumplan y termina con código 1 si la entrega se rechaza.
+
+| Indicador | Criterio de aceptación |
+| --- | --- |
+| Disponibilidad `/salud` | HTTP 200 |
+| Funcionalidad `/pedidos/limite` | Límite esperado de 5 pedidos |
+| Tasa de errores | ≤ 1 % |
+| Latencia p90 | ≤ 500 ms |
+
+El workflow `.github/workflows/control-operativo.yml` se ejecuta manualmente con el escenario y el `LIMITE_PEDIDOS` a configurar. Descarga la imagen publicada por digest (**sin reconstruirla**), la ejecuta con esa configuración y aplica el control.
+
+### 3. Resultados de los tres escenarios
+
+Misma imagen en las tres ejecuciones (ID `sha256:1dedd712…`); solo cambia la configuración `LIMITE_PEDIDOS`.
+
+| Escenario | `LIMITE_PEDIDOS` | `/salud` 200 | Límite 5 correcto | Errores | p50 | p90 | Decisión | Ejecución |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Inicial | 5 | 20/20 | 20/20 | 0/40 (0 %) | 0.46 ms | 0.52 ms | ✅ ACEPTADA | [#1](https://github.com/csjurado/comercial-andina/actions/runs/50737350592) |
+| Problemático | 20 | 20/20 | 0/20 (devuelve 20) | 20/40 (50 %) | 0.60 ms | 0.71 ms | ❌ RECHAZADA | [#2](https://github.com/csjurado/comercial-andina/actions/runs/50737733765) |
+| Recuperado | 5 | 20/20 | 20/20 | 0/40 (0 %) | 0.68 ms | 0.77 ms | ✅ ACEPTADA | [#3](https://github.com/csjurado/comercial-andina/actions/runs/50737897723) |
+
+En el escenario problemático la aplicación estaba **disponible** (`/salud` respondió 200 en todas las solicitudes y la latencia cumplió), pero la configuración era incorrecta: el control lo detectó por funcionalidad y tasa de errores, y la ejecución falló. La corrección consistió únicamente en volver a configurar `LIMITE_PEDIDOS=5` sobre la misma imagen.
+
+---
+
 ## Infraestructura (Semana 1)
 
 Ejemplo didáctico original de apoyo a los **tres materiales propios** y la **Tarea 1** de la asignatura *Automatización y Entrega Continua en la Nube*. Mantiene el código en GitHub gratuito y utiliza **exclusivamente el entorno autorizado del laboratorio AZ-400** para operaciones de Azure.
