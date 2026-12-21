@@ -340,6 +340,39 @@ jobs:
             and .version == $version' \
             /tmp/respuesta.json
 
+      - name: Comprobar limite de pedidos en el contenedor
+        shell: bash
+        run: |
+          VERSION=$(python3 -c "from app.main import APP_VERSION; print(APP_VERSION)")
+          PREDETERMINADO=$(python3 -c "from app.main import LIMITE_PREDETERMINADO; print(LIMITE_PREDETERMINADO)")
+
+          # 1) Sin variable: debe usar el limite predeterminado de la version
+          curl -fsS --max-time 5 http://127.0.0.1:8080/pedidos/limite | tee /tmp/limite.json
+          echo
+          jq -e --arg v "$VERSION" --argjson l "$PREDETERMINADO" \
+            '.version == $v and .limite_pedidos == $l and .origen == "predeterminado"' \
+            /tmp/limite.json
+
+          # 2) Misma imagen con LIMITE_PEDIDOS=5: la variable tiene prioridad
+          docker run -d \
+            --name portal-ci-limite \
+            -p 127.0.0.1:8081:8080 \
+            -e APP_ENV=test \
+            -e LIMITE_PEDIDOS=5 \
+            portal-pedidos:ci
+
+          for intento in {1..15}; do
+            if curl -fsS --max-time 2 -o /tmp/limite5.json \
+              http://127.0.0.1:8081/pedidos/limite 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          cat /tmp/limite5.json
+          echo
+          jq -e '.limite_pedidos == 5 and .origen == "variable"' /tmp/limite5.json  
+
       - name: Exportar imagen comprobada
         shell: bash
         run: |
@@ -373,6 +406,8 @@ jobs:
         run: |
           docker logs portal-ci 2>&1 || true
           docker rm -f portal-ci || true
+          docker logs portal-ci-limite 2>&1 || true
+          docker rm -f portal-ci-limite || true
 
           
   publicar_imagen:
